@@ -1,0 +1,236 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Assigns additional AWS security groups to Ona dev environments based on the
+  Ona project ID. Deploys EventBridge + Lambda that fires when an environment
+  EC2 instance enters "running" state, reads the gitpod.dev/project-id tag,
+  and attaches the configured security groups. The Ona base SG is preserved.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Ona Runner Configuration
+        Parameters:
+          - RunnerID
+      - Label:
+          default: Security Group Mapping
+        Parameters:
+          - ProjectSGMapping
+    ParameterLabels:
+      RunnerID:
+        default: Ona Runner ID
+      ProjectSGMapping:
+        default: Project to Security Group Mapping (JSON)
+  Usage:
+    Steps:
+      - "1. Pre-create security groups in the same VPC as the Ona runner."
+      - "2. Deploy this stack with the runner ID and a JSON mapping of project UUIDs to SG IDs."
+      - "3. Start an environment. The Lambda attaches the SGs before the environment is reachable."
+    MappingFormat: |
+      {
+        "<project-uuid-1>": ["sg-0abc123"],
+        "<project-uuid-2>": ["sg-0def456", "sg-0ghi789"],
+        "_default": ["sg-0zzz999"]
+      }
+    Notes:
+      - "Keys are Ona project UUIDs (visible in the Ona dashboard URL or API)."
+      - "Values are lists of additional security group IDs to attach."
+      - "_default (optional) is applied to projects not explicitly listed."
+      - "The Ona-managed base security group is always preserved."
+      - "To update the mapping, update the stack. Changes apply to newly started environments."
+
+Parameters:
+  RunnerID:
+    Type: String
+    Description: >-
+      The Ona runner UUID to scope this integration to. Only environments
+      running on this runner will have security groups assigned. Find this
+      in the Ona dashboard under Runners, or via the Ona API.
+    AllowedPattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    ConstraintDescription: Must be a valid UUID (e.g., d2c94c27-3b76-4a42-b88c-95a85e392c68)
+
+  ProjectSGMapping:
+    Type: String
+    Description: >-
+      JSON object mapping Ona project UUIDs to lists of security group IDs.
+      Use "_default" as a key to apply SGs to projects not explicitly listed.
+      Example: {"proj-uuid-1": ["sg-abc"], "_default": ["sg-zzz"]}
+    Default: "{}"
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Lambda Function
+  # ---------------------------------------------------------------------------
+  SGAssignmentFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "ona-sg-assignment-${RunnerID}"
+      Description: >-
+        Assigns additional security groups to Ona dev environment EC2 instances
+        based on the project they belong to.
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 30
+      MemorySize: 128
+      Role: !GetAtt SGAssignmentRole.Arn
+      Environment:
+        Variables:
+          PROJECT_SG_MAPPING: !Ref ProjectSGMapping
+          RUNNER_ID: !Ref RunnerID
+      Code:
+        ZipFile: |
+          import json, logging, os, boto3
+          log = logging.getLogger()
+          log.setLevel(logging.INFO)
+          ec2 = boto3.client("ec2")
+
+          def handler(event, context):
+              iid = event.get("detail", {}).get("instance-id")
+              if not iid or event.get("detail", {}).get("state") != "running":
+                  return {"status": "skipped"}
+              try:
+                  mapping = json.loads(os.environ.get("PROJECT_SG_MAPPING", "{}"))
+              except json.JSONDecodeError:
+                  log.error("Invalid PROJECT_SG_MAPPING JSON")
+                  return {"status": "error", "reason": "bad mapping"}
+              if not mapping:
+                  return {"status": "skipped", "reason": "empty mapping"}
+              want_runner = os.environ.get("RUNNER_ID", "")
+              try:
+                  res = ec2.describe_instances(InstanceIds=[iid])
+              except Exception as e:
+                  log.error("DescribeInstances %s: %s", iid, e)
+                  return {"status": "error", "reason": str(e)}
+              insts = [i for r in res.get("Reservations", []) for i in r.get("Instances", [])]
+              if not insts:
+                  return {"status": "skipped", "reason": "not found"}
+              inst = insts[0]
+              tags = {t["Key"]: t["Value"] for t in inst.get("Tags", [])}
+              if tags.get("gitpod.dev/runner-id", "") != want_runner:
+                  log.info("Runner mismatch on %s, skipping", iid)
+                  return {"status": "skipped", "reason": "runner mismatch"}
+              pid = tags.get("gitpod.dev/project-id", "")
+              if not pid:
+                  return {"status": "skipped", "reason": "no project tag"}
+              extra = mapping.get(pid, mapping.get("_default"))
+              if not extra:
+                  log.info("No mapping for project %s", pid)
+                  return {"status": "skipped", "reason": "no match"}
+              cur = [sg["GroupId"] for sg in inst.get("SecurityGroups", [])]
+              merged = list(dict.fromkeys(cur + extra))
+              if len(merged) > 5:
+                  log.error("%s: %d SGs would exceed limit of 5", iid, len(merged))
+                  return {"status": "error", "reason": "exceeds 5 SG limit"}
+              if set(merged) == set(cur):
+                  return {"status": "skipped", "reason": "already correct"}
+              try:
+                  ec2.modify_instance_attribute(InstanceId=iid, Groups=merged)
+              except Exception as e:
+                  log.error("ModifyInstanceAttribute %s: %s", iid, e)
+                  return {"status": "error", "reason": str(e)}
+              log.info("Applied SGs on %s: project=%s before=%s after=%s", iid, pid, cur, merged)
+              return {"status": "applied", "instance": iid, "project": pid, "sgs": merged}
+
+  # ---------------------------------------------------------------------------
+  # IAM Role for the Lambda
+  # ---------------------------------------------------------------------------
+  SGAssignmentRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "ona-sg-assignment-${RunnerID}"
+      Description: >-
+        Allows the Ona SG assignment Lambda to describe EC2 instances and
+        modify their security group assignments.
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: EC2SecurityGroupAssignment
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Read instance details (tags, current SGs)
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeInstances
+                  - ec2:DescribeInstanceAttribute
+                Resource: "*"
+              # Modify SGs — scoped to instances tagged with this runner ID
+              - Effect: Allow
+                Action:
+                  - ec2:ModifyInstanceAttribute
+                Resource: !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+                Condition:
+                  StringEquals:
+                    "ec2:ResourceTag/gitpod.dev/runner-id": !Ref RunnerID
+        - PolicyName: CloudWatchLogs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt SGAssignmentLogGroup.Arn
+
+  # ---------------------------------------------------------------------------
+  # CloudWatch Log Group
+  # ---------------------------------------------------------------------------
+  SGAssignmentLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/ona-sg-assignment-${RunnerID}"
+      RetentionInDays: 30
+
+  # ---------------------------------------------------------------------------
+  # EventBridge Rule
+  # ---------------------------------------------------------------------------
+  SGAssignmentRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "ona-sg-assignment-${RunnerID}"
+      Description: >-
+        Triggers the SG assignment Lambda when an Ona environment EC2 instance
+        enters the running state.
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.ec2
+        detail-type:
+          - "EC2 Instance State-change Notification"
+        detail:
+          state:
+            - running
+      Targets:
+        - Id: SGAssignmentLambda
+          Arn: !GetAtt SGAssignmentFunction.Arn
+
+  # Permission for EventBridge to invoke the Lambda
+  SGAssignmentPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SGAssignmentFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SGAssignmentRule.Arn
+
+Outputs:
+  LambdaFunctionArn:
+    Description: ARN of the SG assignment Lambda function
+    Value: !GetAtt SGAssignmentFunction.Arn
+
+  EventBridgeRuleArn:
+    Description: ARN of the EventBridge rule
+    Value: !GetAtt SGAssignmentRule.Arn
+
+  IAMRoleArn:
+    Description: ARN of the Lambda execution role
+    Value: !GetAtt SGAssignmentRole.Arn
+
+  LogGroupName:
+    Description: CloudWatch Log Group for Lambda logs
+    Value: !Ref SGAssignmentLogGroup
